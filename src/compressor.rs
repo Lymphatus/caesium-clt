@@ -6,6 +6,7 @@ use caesium::{compress_in_memory, compress_to_size_in_memory, convert_in_memory,
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::iter::ParallelIterator;
 use rayon::prelude::IntoParallelRefIterator;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -79,9 +80,11 @@ pub fn start_compression(
     progress_bar: &ProgressBar,
     dry_run: bool,
 ) -> Vec<CompressionResult> {
-    input_files
-        .par_iter()
-        .map(|input_file| {
+    let jobs = plan_output_paths(input_files, options);
+    progress_bar.set_length(jobs.len() as u64);
+    jobs.par_iter()
+        .map(|(index, output_path)| {
+            let input_file = &input_files[*index];
             let spinner = multi_progress.add(ProgressBar::new_spinner());
             spinner.set_style(
                 ProgressStyle::default_spinner()
@@ -92,7 +95,7 @@ pub fn start_compression(
             spinner.set_message(format!("{}", input_file.display()));
             spinner.enable_steady_tick(std::time::Duration::from_millis(100));
 
-            let result = perform_compression(input_file, options, dry_run);
+            let result = perform_compression(input_file, output_path.as_deref(), options, dry_run);
 
             spinner.finish_and_clear();
             progress_bar.inc(1);
@@ -101,7 +104,12 @@ pub fn start_compression(
         .collect()
 }
 
-fn perform_compression(input_file: &PathBuf, options: &CompressionOptions, dry_run: bool) -> CompressionResult {
+fn perform_compression(
+    input_file: &PathBuf,
+    output_path: Option<&Path>,
+    options: &CompressionOptions,
+    dry_run: bool,
+) -> CompressionResult {
     let mut compression_result = CompressionResult {
         original_path: input_file.display().to_string(),
         output_path: String::new(),
@@ -129,16 +137,21 @@ fn perform_compression(input_file: &PathBuf, options: &CompressionOptions, dry_r
 
     compression_result.original_size = original_file_size;
 
-    let output_full_path = match setup_output_path(input_file, options, &mut compression_result, dry_run) {
-        Some(path) => path,
-        None => {
-            compression_result.message = "Error setting up output path".to_string();
-            return compression_result;
-        }
+    let Some(output_full_path) = output_path else {
+        compression_result.message = "Error setting up output path".to_string();
+        return compression_result;
     };
+    if !dry_run {
+        if let Some(parent) = output_full_path.parent() {
+            if !parent.is_dir() && fs::create_dir_all(parent).is_err() {
+                compression_result.message = "Error creating output directory".to_string();
+                return compression_result;
+            }
+        }
+    }
     compression_result.output_path = output_full_path.display().to_string();
 
-    if skip_due_to_overwrite_policy(options, &output_full_path, original_file_size, &mut compression_result) {
+    if skip_due_to_overwrite_policy(options, output_full_path, original_file_size, &mut compression_result) {
         return compression_result;
     }
 
@@ -166,7 +179,7 @@ fn perform_compression(input_file: &PathBuf, options: &CompressionOptions, dry_r
 
     if skip_due_to_bigger_policy(
         options,
-        &output_full_path,
+        output_full_path,
         output_file_size,
         original_file_size,
         &mut compression_result,
@@ -174,7 +187,25 @@ fn perform_compression(input_file: &PathBuf, options: &CompressionOptions, dry_r
         return compression_result;
     }
 
-    if let Err(msg) = write_compressed_file(&output_full_path, &compressed_image, options, &input_file_metadata) {
+    let file = if options.overwrite_policy == OverwritePolicy::Never {
+        File::create_new(output_full_path)
+    } else {
+        File::create(output_full_path)
+    };
+    let file = match file {
+        Ok(file) => file,
+        Err(err)
+            if err.kind() == io::ErrorKind::AlreadyExists && options.overwrite_policy == OverwritePolicy::Never =>
+        {
+            mark_existing_output(&mut compression_result, original_file_size);
+            return compression_result;
+        }
+        Err(_) => {
+            compression_result.message = "Error creating output file".to_string();
+            return compression_result;
+        }
+    };
+    if let Err(msg) = write_compressed_file(file, &compressed_image, options, &input_file_metadata) {
         compression_result.message = msg;
         return compression_result;
     }
@@ -188,57 +219,126 @@ fn is_resize_needed(options: &CompressionOptions) -> bool {
     options.width.is_some() || options.height.is_some() || options.long_edge.is_some() || options.short_edge.is_some()
 }
 
-fn setup_output_path(
-    input_file: &Path,
-    options: &CompressionOptions,
-    compression_result: &mut CompressionResult,
-    dry_run: bool,
-) -> Option<PathBuf> {
-    let output_directory = determine_output_directory(input_file, options, compression_result)?;
-    let (output_directory, filename) = compute_output_full_path(
-        output_directory,
-        input_file,
+fn output_path(input: &Path, options: &CompressionOptions) -> Option<PathBuf> {
+    let directory = if options.same_folder_as_input {
+        input.parent()?
+    } else {
+        options.output_folder.as_deref()?
+    };
+    let (directory, name) = compute_output_full_path(
+        directory,
+        input,
         &options.base_path,
         options.keep_structure,
-        options.suffix.as_ref().unwrap_or(&String::new()).as_ref(),
+        options.suffix.as_deref().unwrap_or(""),
         options.format,
-        options.same_folder_as_input || output_directory == options.base_path,
+        options.same_folder_as_input || directory == options.base_path,
     )?;
-
-    if dry_run {
-        return Some(output_directory.join(filename));
-    }
-
-    if !output_directory.exists() && fs::create_dir_all(&output_directory).is_err() {
-        compression_result.message = "Error creating output directory".to_string();
-        return None;
-    }
-
-    Some(output_directory.join(filename))
+    Some(directory.join(name))
 }
 
-fn determine_output_directory<'a>(
-    input_file: &'a Path,
-    options: &'a CompressionOptions,
-    compression_result: &mut CompressionResult,
-) -> Option<&'a Path> {
-    if options.same_folder_as_input {
-        match input_file.parent() {
-            Some(p) => Some(p),
-            None => {
-                compression_result.message = "Error getting parent directory".to_string();
-                None
+fn resolved_path(path: &Path) -> PathBuf {
+    let absolute_path = absolute(path).unwrap_or_else(|_| path.to_owned());
+    // Resolve directory aliases even when the output or its directory does not exist yet.
+    let mut path = absolute_path.clone();
+    for ancestor in absolute_path.ancestors() {
+        if let Ok(mut resolved) = fs::canonicalize(ancestor) {
+            for component in absolute_path.strip_prefix(ancestor).unwrap().components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    _ => resolved.push(component),
+                }
             }
+            path = resolved;
+            break;
         }
-    } else {
-        match options.output_folder.as_ref() {
-            Some(p) => Some(p),
-            None => {
-                compression_result.message = "Error getting output directory".to_string();
-                None
+    }
+    path
+}
+
+fn collision_key(path: PathBuf) -> PathBuf {
+    // The usual Windows and macOS volumes are case-insensitive.
+    if cfg!(any(windows, target_os = "macos")) {
+        if let Some(text) = path.to_str() {
+            let folded = text.to_lowercase();
+            #[cfg(target_os = "macos")]
+            let folded = {
+                use unicode_normalization::UnicodeNormalization;
+                folded.nfd().collect::<String>()
+            };
+            return PathBuf::from(folded);
+        }
+    }
+    path
+}
+
+fn plan_output_paths(inputs: &[PathBuf], options: &CompressionOptions) -> Vec<(usize, Option<PathBuf>)> {
+    let mut paths: Vec<_> = inputs.iter().map(|input| output_path(input, options)).collect();
+    let sources: Vec<_> = inputs.iter().map(|p| resolved_path(p)).collect();
+    let destinations: Vec<_> = paths.iter().map(|p| p.as_deref().map(resolved_path)).collect();
+    let mut order: Vec<_> = (0..inputs.len()).collect();
+    order.sort_by(|&a, &b| sources[a].cmp(&sources[b]).then_with(|| inputs[a].cmp(&inputs[b])));
+
+    // Overlapping arguments can request the same conversion twice. Keep distinct destinations,
+    // including an alias with a different output filename.
+    let mut unique = HashSet::new();
+    order.retain(|&i| unique.insert((&sources[i], &destinations[i])));
+    let source_keys: Vec<_> = sources.into_iter().map(collision_key).collect();
+    let destinations: Vec<_> = destinations.into_iter().map(|p| p.map(collision_key)).collect();
+    let mut readers = HashMap::new();
+    for &i in &order {
+        *readers.entry(&source_keys[i]).or_insert(0usize) += 1;
+    }
+
+    // Reserve every natural name before allocating any numbered names.
+    let mut reserved = HashSet::new();
+    let mut collisions = Vec::new();
+    for &i in &order {
+        if let Some(key) = &destinations[i] {
+            // Only a sole reader can safely modify its source in place.
+            let writable = match readers.get(key) {
+                None => true,
+                Some(1) => key == &source_keys[i],
+                Some(_) => false,
+            };
+            if !writable || !reserved.insert(key.clone()) {
+                collisions.push((i, key));
             }
         }
     }
+
+    reserved.extend(source_keys.iter().cloned());
+    let mut suffixes = HashMap::new();
+    for (index, key) in collisions {
+        let path = paths[index].as_mut().unwrap();
+        let next = suffixes.entry(key).or_insert(1usize);
+        loop {
+            let mut name = path.file_stem().unwrap_or_default().to_os_string();
+            name.push(format!(" ({next})"));
+            if let Some(extension) = path.extension() {
+                name.push(".");
+                name.push(extension);
+            }
+            *next += 1;
+            let candidate = path.with_file_name(name);
+            let candidate_key = collision_key(resolved_path(&candidate));
+            if reserved.insert(candidate_key) {
+                *path = candidate;
+                break;
+            }
+        }
+    }
+    // Report results in the original argument order.
+    order.sort_unstable();
+    order.into_iter().map(|i| (i, paths[i].take())).collect()
+}
+
+fn mark_existing_output(result: &mut CompressionResult, original_size: u64) {
+    result.status = CompressionStatus::Skipped;
+    result.compressed_size = original_size;
+    result.message = "File already exists, skipped due overwrite policy".to_string();
 }
 
 fn skip_due_to_overwrite_policy(
@@ -248,9 +348,7 @@ fn skip_due_to_overwrite_policy(
     compression_result: &mut CompressionResult,
 ) -> bool {
     if options.overwrite_policy == OverwritePolicy::Never && output_path.exists() {
-        compression_result.status = CompressionStatus::Skipped;
-        compression_result.compressed_size = original_size;
-        compression_result.message = "File already exists, skipped due overwrite policy".to_string();
+        mark_existing_output(compression_result, original_size);
         return true;
     }
 
@@ -390,13 +488,11 @@ fn skip_due_to_bigger_policy(
 }
 
 fn write_compressed_file(
-    output_path: &PathBuf,
+    mut output_file: File,
     compressed_image: &[u8],
     options: &CompressionOptions,
     input_file_metadata: &Metadata,
 ) -> Result<(), String> {
-    let mut output_file = File::create(output_path).map_err(|_| "Error creating output file".to_string())?;
-
     output_file
         .write_all(compressed_image)
         .map_err(|_| "Error writing output file".to_string())?;
@@ -765,6 +861,108 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, (subfolder, "test_suffix.jpg".into()));
+    }
+
+    #[test]
+    fn conversion_assigns_repeatable_names_before_writing() {
+        let directory = tempdir().unwrap();
+        let paths: Vec<_> = ["photo.png", "photo (1).png", "photo.jpg"]
+            .iter()
+            .map(|name| directory.path().join(name))
+            .collect();
+        fs::copy("samples/p0.png", &paths[0]).unwrap();
+        fs::copy("samples/p0.png", &paths[1]).unwrap();
+        fs::copy("samples/j0.JPG", &paths[2]).unwrap();
+        let out = directory.path().join("out");
+        let mut options = setup_options();
+        options.output_folder = Some(out.clone());
+        options.base_path = directory.path().into();
+        options.format = OutputFormat::Webp;
+        options.overwrite_policy = OverwritePolicy::Never;
+        let progress = MultiProgress::with_draw_target(ProgressDrawTarget::hidden());
+        let bar = ProgressBar::hidden();
+        let expected = ["photo (2).webp", "photo (1).webp", "photo.webp"];
+
+        let preview = start_compression(&paths, &options, &progress, &bar, true);
+        assert!(!out.exists());
+        for (result, name) in preview.iter().zip(expected) {
+            assert_eq!(Path::new(&result.output_path), out.join(name));
+        }
+        let mut reversed = paths.clone();
+        reversed.reverse();
+        reversed.push(reversed[0].clone());
+        let actual = start_compression(&reversed, &options, &progress, &bar, false);
+        assert_eq!(actual.len(), preview.len());
+        for (result, planned) in actual.iter().rev().zip(&preview) {
+            assert!(matches!(result.status, CompressionStatus::Success));
+            assert_eq!(result.output_path, planned.output_path);
+            assert!(Path::new(&result.output_path).is_file());
+        }
+        let repeated = start_compression(&paths, &options, &progress, &bar, false);
+        assert!(repeated.iter().all(|r| matches!(r.status, CompressionStatus::Skipped)));
+        assert_eq!(fs::read_dir(out).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn converting_beside_an_input_preserves_its_natural_name() {
+        let directory = tempdir().unwrap();
+        let inputs = [directory.path().join("photo.jpg"), directory.path().join("photo.webp")];
+        let mut options = setup_options();
+        options.same_folder_as_input = true;
+        options.format = OutputFormat::Webp;
+        assert_eq!(
+            plan_output_paths(&inputs, &options),
+            [
+                (0, Some(directory.path().join("photo (1).webp"))),
+                (1, Some(inputs[1].clone()))
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_with_two_names_is_not_modified_while_another_job_reads_it() {
+        let directory = tempdir().unwrap();
+        let photo = directory.path().join("photo.webp");
+        let alias = directory.path().join("alias.jpg");
+        fs::copy("samples/w0.webp", &photo).unwrap();
+        std::os::unix::fs::symlink(&photo, &alias).unwrap();
+        let mut options = setup_options();
+        options.same_folder_as_input = true;
+        options.format = OutputFormat::Webp;
+        assert_eq!(
+            plan_output_paths(&[photo, alias], &options),
+            [
+                (0, Some(directory.path().join("photo (1).webp"))),
+                (1, Some(directory.path().join("alias.webp")))
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn equivalent_unicode_spellings_reserve_the_same_output_name() {
+        assert_eq!(
+            collision_key(PathBuf::from("Café.webp")),
+            collision_key(PathBuf::from("Cafe\u{301}.webp"))
+        );
+    }
+
+    #[test]
+    fn output_directory_alias_cannot_steal_an_inputs_name() {
+        let directory = tempdir().unwrap();
+        let sub = directory.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let inputs = [directory.path().join("photo.jpg"), directory.path().join("photo.webp")];
+        for file in &inputs {
+            File::create(file).unwrap();
+        }
+        let mut options = setup_options();
+        options.output_folder = Some(sub.join(".."));
+        options.format = OutputFormat::Webp;
+        let paths = plan_output_paths(&inputs, &options);
+        assert_eq!(paths[0].1.as_ref().unwrap().file_name().unwrap(), "photo (1).webp");
+        assert_eq!(paths[1].1.as_ref().unwrap().file_name().unwrap(), "photo.webp");
     }
 
     #[test]

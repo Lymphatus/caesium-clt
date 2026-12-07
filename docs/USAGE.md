@@ -62,6 +62,10 @@
 
 ##### Destination
 
+When inputs would have the same output name in the same directory, Caesium adds numbered suffixes before
+the extension, such as `photo (1).webp`. The same set of inputs gets the same output names on repeat runs
+and in `--dry-run`, regardless of argument or processing order.
+
 - `-o, --output <OUTPUT>`  
   Sets the output folder. If the folder does not exist, it will be created. Can't be used with `--same-folder-as-input`.
 - `--same-folder-as-input`  
